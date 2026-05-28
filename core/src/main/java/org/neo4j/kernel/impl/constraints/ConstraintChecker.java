@@ -20,8 +20,11 @@ import org.neo4j.collection.PrimitiveArrays;
 import org.neo4j.internal.kernel.api.CursorFactory;
 import org.neo4j.internal.kernel.api.Read;
 import org.neo4j.internal.kernel.api.TokenSet;
+import org.neo4j.internal.kernel.api.exceptions.schema.ConstraintValidationException;
 import org.neo4j.internal.kernel.api.exceptions.schema.ConstraintValidationException.Phase;
-import org.neo4j.internal.schema.*;
+import org.neo4j.internal.schema.ConstraintDescriptor;
+import org.neo4j.internal.schema.LabelSchemaDescriptor;
+import org.neo4j.internal.schema.RelationTypeSchemaDescriptor;
 import org.neo4j.internal.schema.constraints.ConstraintDescriptorFactory;
 import org.neo4j.io.pagecache.context.CursorContext;
 import org.neo4j.kernel.api.exceptions.schema.NodePropertyExistenceException;
@@ -75,23 +78,13 @@ public class ConstraintChecker {
                 for (Iterator<ConstraintDescriptor> it = storageReader.constraintsGetAll(); it.hasNext(); ) {
                     ConstraintDescriptor constraintDescriptor = it.next();
                     if (constraintDescriptor.enforcesPropertyExistence()) {
-                        constraintDescriptor.schema().processWith(new SchemaProcessor() {
-                            @Override
-                            public void processSpecific(LabelSchemaDescriptor labelSchemaDescriptor) {
-                                nodeLabelSchemaDescriptors.add(labelSchemaDescriptor);
-                            }
+                        if (constraintDescriptor.schema().isSchemaDescriptorType(LabelSchemaDescriptor.class)) {
+                            nodeLabelSchemaDescriptors.add((LabelSchemaDescriptor) constraintDescriptor);
+                        }
 
-                            @Override
-                            public void processSpecific(RelationTypeSchemaDescriptor relationTypeSchemaDescriptor) {
-                                relsLabelSchemaDescriptors.add(relationTypeSchemaDescriptor);
-                            }
-
-                            @Override
-                            public void processSpecific(SchemaDescriptor schemaDescriptor) {
-                                throw new UnsupportedOperationException(
-                                        "processSpecific for SchemaDescriptor class is not implemented.");
-                            }
-                        });
+                        if (constraintDescriptor.schema().isSchemaDescriptorType(RelationTypeSchemaDescriptor.class)) {
+                            relsLabelSchemaDescriptors.add((RelationTypeSchemaDescriptor) constraintDescriptor);
+                        }
                     }
                 }
 
@@ -272,14 +265,14 @@ public class ConstraintChecker {
                     ConstraintDescriptor constraintDescriptor = constraintDescriptorIterator.next();
 
                     if (constraintDescriptor.enforcesPropertyExistence()) {
-                        throw new NodePropertyExistenceException(
+                        Function<LabelSchemaDescriptor, ConstraintDescriptor> constraintDescriptorFunction =
+                                (descriptorVar) -> ConstraintDescriptorFactory.existsForSchema(descriptorVar, false);
+                        throw NodePropertyExistenceException.propertyPresenceViolation(
                                 labelSchemaDescriptor,
-                                constraintDescriptor.isNodeKeyConstraint()
-                                        ? ConstraintDescriptorFactory::keyForSchema
-                                        : ConstraintDescriptorFactory::existsForSchema,
-                                Phase.VALIDATION,
-                                nodeId,
-                                storageReader.tokenNameLookup());
+                                storageReader.tokenNameLookup(),
+                                constraintDescriptorFunction.apply(labelSchemaDescriptor),
+                                ConstraintValidationException.Phase.VERIFICATION,
+                                nodeId);
                     }
                 }
 
@@ -319,14 +312,19 @@ public class ConstraintChecker {
                     ConstraintDescriptor constraintDescriptor = constraintDescriptorIterator.next();
 
                     if (constraintDescriptor.enforcesPropertyExistence()) {
-                        throw new RelationshipPropertyExistenceException(
-                                relationTypeSchemaDescriptor,
+
+                        ConstraintDescriptor constraintDescriptorToUse =
                                 constraintDescriptor.isRelationshipKeyConstraint()
-                                        ? ConstraintDescriptorFactory::keyForSchema
-                                        : ConstraintDescriptorFactory::existsForSchema,
+                                        ? ConstraintDescriptorFactory.keyForSchema(relationTypeSchemaDescriptor)
+                                        : ConstraintDescriptorFactory.existsForSchema(
+                                                relationTypeSchemaDescriptor, false);
+
+                        throw RelationshipPropertyExistenceException.propertyPresenceViolation(
+                                relationTypeSchemaDescriptor,
+                                storageReader.tokenNameLookup(),
+                                constraintDescriptorToUse,
                                 Phase.VALIDATION,
-                                relId,
-                                storageReader.tokenNameLookup());
+                                relId);
                     }
                 }
 

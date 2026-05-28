@@ -26,25 +26,14 @@ package org.neo4j.kernel.impl.constraints;
 
 import org.neo4j.annotations.service.ServiceProvider;
 import org.neo4j.common.TokenNameLookup;
-import org.neo4j.internal.kernel.api.CursorFactory;
-import org.neo4j.internal.kernel.api.EntityCursor;
-import org.neo4j.internal.kernel.api.NodeCursor;
-import org.neo4j.internal.kernel.api.NodeLabelIndexCursor;
-import org.neo4j.internal.kernel.api.PropertyCursor;
-import org.neo4j.internal.kernel.api.Read;
-import org.neo4j.internal.kernel.api.RelationshipScanCursor;
-import org.neo4j.internal.kernel.api.RelationshipTypeIndexCursor;
+import org.neo4j.internal.kernel.api.*;
 import org.neo4j.internal.kernel.api.exceptions.schema.ConstraintValidationException;
 import org.neo4j.internal.kernel.api.exceptions.schema.CreateConstraintFailureException;
 import org.neo4j.internal.schema.ConstraintDescriptor;
 import org.neo4j.internal.schema.LabelSchemaDescriptor;
 import org.neo4j.internal.schema.RelationTypeSchemaDescriptor;
 import org.neo4j.internal.schema.SchemaDescriptor;
-import org.neo4j.internal.schema.constraints.ConstraintDescriptorFactory;
-import org.neo4j.internal.schema.constraints.KeyConstraintDescriptor;
-import org.neo4j.internal.schema.constraints.TypeConstraintDescriptor;
-import org.neo4j.internal.schema.constraints.TypeRepresentation;
-import org.neo4j.internal.schema.constraints.UniquenessConstraintDescriptor;
+import org.neo4j.internal.schema.constraints.*;
 import org.neo4j.io.pagecache.context.CursorContext;
 import org.neo4j.kernel.api.exceptions.schema.NodePropertyExistenceException;
 import org.neo4j.kernel.api.exceptions.schema.PropertyTypeException;
@@ -59,7 +48,8 @@ import org.neo4j.values.storable.Value;
 @ServiceProvider
 public class DozerDbConstraintSemantics extends StandardConstraintSemantics {
 
-    protected final StandardConstraintRuleAccessor accessor = new StandardConstraintRuleAccessor();
+    protected final StandardConstraintRuleAccessor standardConstraintRuleAccessor =
+            new StandardConstraintRuleAccessor();
 
     public DozerDbConstraintSemantics() {
         this(1);
@@ -107,7 +97,8 @@ public class DozerDbConstraintSemantics extends StandardConstraintSemantics {
             NodeCursor nodeCursor,
             PropertyCursor propertyCursor,
             LabelSchemaDescriptor descriptor,
-            TokenNameLookup tokenNameLookup)
+            TokenNameLookup tokenNameLookup,
+            boolean isDependent)
             throws CreateConstraintFailureException {
 
         // TODO: We need to loop through the cursor and check each one for property constraints using property ids in
@@ -122,7 +113,8 @@ public class DozerDbConstraintSemantics extends StandardConstraintSemantics {
             RelationshipScanCursor relationshipCursor,
             PropertyCursor propertyCursor,
             RelationTypeSchemaDescriptor descriptor,
-            TokenNameLookup tokenNameLookup)
+            TokenNameLookup tokenNameLookup,
+            boolean isDependent)
             throws CreateConstraintFailureException {
         // TODO: Implement
     }
@@ -132,38 +124,47 @@ public class DozerDbConstraintSemantics extends StandardConstraintSemantics {
             RelationshipTypeIndexCursor allRelationships,
             PropertyCursor propertyCursor,
             RelationTypeSchemaDescriptor descriptor,
-            TokenNameLookup tokenNameLookup)
+            TokenNameLookup tokenNameLookup,
+            boolean isDependent)
             throws CreateConstraintFailureException {
         // TODO: Implement
-    }
-
-    protected ConstraintDescriptor readNonStandardConstraint(ConstraintDescriptor constraint, String errorMessage) {
-        // Need to check if constraint supports property existence - throw an error or return constraint.
-        return constraint;
     }
 
     @Override
     public ConstraintDescriptor createUniquenessConstraintRule(
             long ruleId, UniquenessConstraintDescriptor descriptor, long indexId) {
-        return accessor.createUniquenessConstraintRule(ruleId, descriptor, indexId);
+        return standardConstraintRuleAccessor.createUniquenessConstraintRule(ruleId, descriptor, indexId);
     }
 
     @Override
     public ConstraintDescriptor createKeyConstraintRule(long ruleId, KeyConstraintDescriptor descriptor, long indexId)
             throws CreateConstraintFailureException {
-        return this.accessor.createKeyConstraintRule(ruleId, descriptor, indexId);
+        return this.standardConstraintRuleAccessor.createKeyConstraintRule(ruleId, descriptor, indexId);
     }
 
     @Override
     public ConstraintDescriptor createExistenceConstraint(long ruleId, ConstraintDescriptor descriptor)
             throws CreateConstraintFailureException {
-        return this.accessor.createExistenceConstraint(ruleId, descriptor);
+        return this.standardConstraintRuleAccessor.createExistenceConstraint(ruleId, descriptor);
     }
 
     @Override
     public ConstraintDescriptor createPropertyTypeConstraint(long ruleId, TypeConstraintDescriptor descriptor)
             throws CreateConstraintFailureException {
-        return this.accessor.createPropertyTypeConstraint(ruleId, descriptor);
+        return this.standardConstraintRuleAccessor.createPropertyTypeConstraint(ruleId, descriptor);
+    }
+
+    @Override
+    public ConstraintDescriptor createRelationshipEndpointLabelConstraint(
+            long ruleId, RelationshipEndpointLabelConstraintDescriptor descriptor)
+            throws CreateConstraintFailureException {
+        return this.standardConstraintRuleAccessor.createRelationshipEndpointLabelConstraint(ruleId, descriptor);
+    }
+
+    @Override
+    public ConstraintDescriptor createNodeLabelExistenceConstraint(
+            long ruleId, NodeLabelExistenceConstraintDescriptor descriptor) throws CreateConstraintFailureException {
+        return this.standardConstraintRuleAccessor.createNodeLabelExistenceConstraint(ruleId, descriptor);
     }
 
     @Override
@@ -185,24 +186,48 @@ public class DozerDbConstraintSemantics extends StandardConstraintSemantics {
     public void validateNodePropertyExistenceConstraint(
             NodeCursor nodeCursor,
             PropertyCursor propertyCursor,
-            LabelSchemaDescriptor descriptor,
-            TokenNameLookup tokenNameLookup)
+            LabelSchemaDescriptor schema,
+            TokenNameLookup tokenNameLookup,
+            boolean isDependent)
             throws CreateConstraintFailureException {
         while (nodeCursor.next()) {
-            if (this.verify(descriptor.getPropertyIds(), propertyCursor, nodeCursor)) {
+            if (this.verify(schema.getPropertyIds(), propertyCursor, nodeCursor)) {
                 continue;
             }
-            NodePropertyExistenceException nodePropertyExistenceException = new NodePropertyExistenceException(
-                    descriptor,
-                    ConstraintDescriptorFactory::existsForSchema,
-                    ConstraintValidationException.Phase.VERIFICATION,
-                    nodeCursor.nodeReference(),
-                    tokenNameLookup);
+
+            ConstraintDescriptor constraintDescriptor = ConstraintDescriptorFactory.existsForSchema(schema, false);
+
+            NodePropertyExistenceException nodePropertyExistenceException =
+                    NodePropertyExistenceException.propertyPresenceViolation(
+                            schema,
+                            tokenNameLookup,
+                            constraintDescriptor,
+                            ConstraintValidationException.Phase.VERIFICATION,
+                            nodeCursor.nodeReference());
             throw new CreateConstraintFailureException(
                     nodePropertyExistenceException.constraint(), nodePropertyExistenceException);
         }
     }
-
+    /**
+     * Verifies if all specified properties exist in the given entity.
+     * <p>
+     * This method checks the presence of each property ID in the {@code propertyIds} array
+     * within the entity represented by {@code EntityCursor}. It iterates through the entity's
+     * properties using {@code PropertyCursor} and decrements a counter for each matched property.
+     * </p>
+     *
+     * <p>
+     * If all properties specified in {@code propertyIds} are found, the method returns {@code true}.
+     * Otherwise, if one or more properties are missing, it returns {@code false}.
+     * </p>
+     *
+     * @param propertyIds     an array of property IDs to verify in the entity
+     * @param propertyCursor  the {@code PropertyCursor} used to iterate over the entity's properties
+     * @param entityCursor    the {@code EntityCursor} representing the entity to be checked
+     *
+     * @return {@code true} if all properties specified in {@code propertyIds} are present in the entity;
+     *         {@code false} otherwise
+     */
     private boolean verify(int[] propertyIds, PropertyCursor propertyCursor, EntityCursor entityCursor) {
 
         entityCursor.properties(propertyCursor, PropertySelection.onlyKeysSelection(propertyIds));
@@ -220,7 +245,7 @@ public class DozerDbConstraintSemantics extends StandardConstraintSemantics {
             LabelSchemaDescriptor descriptor,
             TokenNameLookup tokenNameLookup)
             throws CreateConstraintFailureException {
-        validateNodePropertyExistenceConstraint(nodeCursor, propertyCursor, descriptor, tokenNameLookup);
+        validateNodePropertyExistenceConstraint(nodeCursor, propertyCursor, descriptor, tokenNameLookup, false);
     }
 
     @Override
@@ -230,7 +255,7 @@ public class DozerDbConstraintSemantics extends StandardConstraintSemantics {
             RelationTypeSchemaDescriptor descriptor,
             TokenNameLookup tokenNameLookup)
             throws CreateConstraintFailureException {
-        validateRelationshipPropertyExistenceConstraint(relCursor, propertyCursor, descriptor, tokenNameLookup);
+        validateRelationshipPropertyExistenceConstraint(relCursor, propertyCursor, descriptor, tokenNameLookup, false);
     }
 
     @Override
@@ -285,6 +310,28 @@ public class DozerDbConstraintSemantics extends StandardConstraintSemantics {
         }
     }
 
+    /**
+     * Validates a property type constraint for a given entity.
+     * <p>
+     * This method checks if the properties associated with the specified {@code EntityCursor}
+     * meet the type requirements specified by the {@code TypeConstraintDescriptor}. It fetches
+     * the property using the {@code PropertyCursor} and verifies its value against the expected
+     * type defined in the constraint descriptor.
+     * </p>
+     *
+     * <p>
+     * If the property value does not satisfy the required type constraints, a
+     * {@code CreateConstraintFailureException} is thrown, encapsulating a
+     * {@code PropertyTypeException} that describes the specific constraint violation.
+     * </p>
+     *
+     * @param descriptor      the {@code TypeConstraintDescriptor} defining the expected property type constraint
+     * @param entityCursor    the {@code EntityCursor} representing the entity to be validated
+     * @param propertyCursor  the {@code PropertyCursor} used to access the entity's property values
+     * @param tokenNameLookup a lookup tool to convert internal token IDs to user-friendly names
+     *
+     * @throws CreateConstraintFailureException if the property type constraint is violated
+     */
     private void validateConstraint(
             TypeConstraintDescriptor descriptor,
             EntityCursor entityCursor,
@@ -296,8 +343,6 @@ public class DozerDbConstraintSemantics extends StandardConstraintSemantics {
         if (propertyCursor.next()) {
             Value value = propertyCursor.propertyValue();
 
-            // if (!descriptor.propertyType().valueIsOfTypes(value)) {
-            System.out.println(" *********************** Do we flip this.....!!!!  ");
             if (TypeRepresentation.disallows(descriptor.propertyType(), value)) {
                 PropertyTypeException propertyTypeException = new PropertyTypeException(
                         descriptor,
@@ -308,5 +353,32 @@ public class DozerDbConstraintSemantics extends StandardConstraintSemantics {
                 throw new CreateConstraintFailureException(propertyTypeException.constraint(), propertyTypeException);
             }
         }
+    }
+
+    @Override
+    public void validateRelationshipEndpointLabelConstraint(
+            RelationshipScanCursor relCursor,
+            NodeCursor nodeCursor,
+            RelationshipEndpointLabelConstraintDescriptor descriptor,
+            TokenNameLookup tokenNameLookup)
+            throws CreateConstraintFailureException {
+        // TODO: Implement
+    }
+
+    @Override
+    public void validateNodeLabelExistenceConstraint(
+            NodeLabelIndexCursor allNodes,
+            NodeCursor nodeCursor,
+            NodeLabelExistenceConstraintDescriptor descriptor,
+            TokenNameLookup tokenNameLookup)
+            throws CreateConstraintFailureException {
+        // TODO: Implement
+    }
+
+    @Override
+    public void validateNodeLabelExistenceConstraint(
+            NodeCursor nodeCursor, NodeLabelExistenceConstraintDescriptor descriptor, TokenNameLookup tokenNameLookup)
+            throws CreateConstraintFailureException {
+        // TODO: Implement
     }
 }

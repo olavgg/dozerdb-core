@@ -27,15 +27,19 @@ package org.neo4j.cypher.internal
 
 import org.neo4j.common.DependencyResolver
 import org.neo4j.configuration.Config
+import org.neo4j.configuration.DozerDbSettings
 import org.neo4j.configuration.GraphDatabaseSettings
 import org.neo4j.configuration.helpers.DatabaseNameValidator
-import org.neo4j.cypher.internal.AdministrationCommandRuntime.NameFields
+import org.neo4j.cypher.internal.AdministrationCommandRuntime.DatabaseNameFields
+import org.neo4j.cypher.internal.AdministrationCommandRuntime.getDatabaseNameFields
 import org.neo4j.cypher.internal.AdministrationCommandRuntime.getNameFields
+import org.neo4j.cypher.internal.AdministrationCommandRuntime.internalKey
 import org.neo4j.cypher.internal.AdministrationCommandRuntime.makeRenameExecutionPlan
 import org.neo4j.cypher.internal.AdministrationCommandRuntime.runtimeStringValue
-import org.neo4j.cypher.internal.administration.AlterUserExecutionPlanner
-import org.neo4j.cypher.internal.administration.CreateUserExecutionPlanner
+import org.neo4j.cypher.internal.AdministrationCommandRuntime.userNamePropKey
 import org.neo4j.cypher.internal.administration.DoNothingExecutionPlanner
+import org.neo4j.cypher.internal.administration.DozerDbAlterUserExecutionPlanner
+import org.neo4j.cypher.internal.administration.DozerDbCreateUserExecutionPlanner
 import org.neo4j.cypher.internal.administration.DropUserExecutionPlanner
 import org.neo4j.cypher.internal.administration.EnsureNodeExistsExecutionPlanner
 import org.neo4j.cypher.internal.administration.SetOwnPasswordExecutionPlanner
@@ -43,27 +47,35 @@ import org.neo4j.cypher.internal.administration.ShowDatabasesExecutionPlanner
 import org.neo4j.cypher.internal.administration.ShowUsersExecutionPlanner
 import org.neo4j.cypher.internal.administration.SystemProcedureCallPlanner
 import org.neo4j.cypher.internal.ast.AdministrationAction
+import org.neo4j.cypher.internal.ast.DatabaseName
 import org.neo4j.cypher.internal.ast.DbmsAction
+import org.neo4j.cypher.internal.ast.DropDatabaseAliasAction
 import org.neo4j.cypher.internal.ast.StartDatabaseAction
 import org.neo4j.cypher.internal.ast.StopDatabaseAction
 import org.neo4j.cypher.internal.ast.UnassignableAction
 import org.neo4j.cypher.internal.expressions.Parameter
+import org.neo4j.cypher.internal.logical.plans.AdministrationCommandLogicalPlan
 import org.neo4j.cypher.internal.logical.plans.AllowedNonAdministrationCommands
 import org.neo4j.cypher.internal.logical.plans.AlterUser
 import org.neo4j.cypher.internal.logical.plans.AssertAllowedDatabaseAction
 import org.neo4j.cypher.internal.logical.plans.AssertAllowedDbmsActions
 import org.neo4j.cypher.internal.logical.plans.AssertAllowedDbmsActionsOrSelf
+import org.neo4j.cypher.internal.logical.plans.AssertCanDropDatabase
 import org.neo4j.cypher.internal.logical.plans.AssertManagementActionNotBlocked
 import org.neo4j.cypher.internal.logical.plans.AssertNotCurrentUser
+import org.neo4j.cypher.internal.logical.plans.CheckNativeAuthentication
 import org.neo4j.cypher.internal.logical.plans.CreateDatabase
 import org.neo4j.cypher.internal.logical.plans.CreateUser
 import org.neo4j.cypher.internal.logical.plans.DoNothingIfDatabaseExists
 import org.neo4j.cypher.internal.logical.plans.DoNothingIfDatabaseNotExists
 import org.neo4j.cypher.internal.logical.plans.DoNothingIfExists
 import org.neo4j.cypher.internal.logical.plans.DoNothingIfNotExists
+import org.neo4j.cypher.internal.logical.plans.DropDatabase
 import org.neo4j.cypher.internal.logical.plans.DropUser
+import org.neo4j.cypher.internal.logical.plans.EnsureDatabaseSafeToDelete
 import org.neo4j.cypher.internal.logical.plans.EnsureNameIsNotAmbiguous
 import org.neo4j.cypher.internal.logical.plans.EnsureNodeExists
+import org.neo4j.cypher.internal.logical.plans.EnsureValidNonSystemDatabase
 import org.neo4j.cypher.internal.logical.plans.EnsureValidNumberOfDatabases
 import org.neo4j.cypher.internal.logical.plans.LogSystemCommand
 import org.neo4j.cypher.internal.logical.plans.LogicalPlan
@@ -74,18 +86,26 @@ import org.neo4j.cypher.internal.logical.plans.SetOwnPassword
 import org.neo4j.cypher.internal.logical.plans.ShowCurrentUser
 import org.neo4j.cypher.internal.logical.plans.ShowDatabase
 import org.neo4j.cypher.internal.logical.plans.ShowUsers
+import org.neo4j.cypher.internal.logical.plans.StartDatabase
+import org.neo4j.cypher.internal.logical.plans.StopDatabase
 import org.neo4j.cypher.internal.logical.plans.SystemProcedureCall
 import org.neo4j.cypher.internal.procs.ActionMapper
 import org.neo4j.cypher.internal.procs.AuthorizationAndPredicateExecutionPlan
 import org.neo4j.cypher.internal.procs.Continue
+import org.neo4j.cypher.internal.procs.ParameterTransformer
 import org.neo4j.cypher.internal.procs.PredicateExecutionPlan
 import org.neo4j.cypher.internal.procs.QueryHandler
 import org.neo4j.cypher.internal.procs.SystemCommandExecutionPlan
+import org.neo4j.cypher.internal.procs.ThrowException
 import org.neo4j.cypher.internal.procs.UpdatingSystemCommandExecutionPlan
 import org.neo4j.cypher.rendering.QueryRenderer
 import org.neo4j.dbms.api.DatabaseLimitReachedException
 import org.neo4j.exceptions.CantCompileQueryException
+import org.neo4j.exceptions.CypherExecutionException
+import org.neo4j.exceptions.DatabaseAdministrationOnFollowerException
 import org.neo4j.exceptions.InvalidArgumentException
+import org.neo4j.exceptions.Neo4jException
+import org.neo4j.graphdb.security.AuthorizationViolationException
 import org.neo4j.internal.kernel.api.security.AbstractSecurityLog
 import org.neo4j.internal.kernel.api.security.AccessMode
 import org.neo4j.internal.kernel.api.security.AdminActionOnResource
@@ -94,16 +114,21 @@ import org.neo4j.internal.kernel.api.security.PermissionState
 import org.neo4j.internal.kernel.api.security.SecurityAuthorizationHandler
 import org.neo4j.internal.kernel.api.security.SecurityContext
 import org.neo4j.internal.kernel.api.security.Segment
+import org.neo4j.kernel.api.exceptions.Status
+import org.neo4j.kernel.api.exceptions.Status.HasStatus
+import org.neo4j.kernel.database.NamedDatabaseId
 import org.neo4j.kernel.database.NormalizedDatabaseName
 import org.neo4j.kernel.impl.api.security.RestrictedAccessMode
+import org.neo4j.kernel.impl.query.TransactionalContext.DatabaseMode
+import org.neo4j.server.security.systemgraph.UserSecurityGraphComponent
+import org.neo4j.values.storable.BooleanValue
 import org.neo4j.values.storable.LongValue
 import org.neo4j.values.storable.TextValue
+import org.neo4j.values.storable.UTF8StringValue
 import org.neo4j.values.storable.Value
 import org.neo4j.values.storable.Values
 import org.neo4j.values.virtual.MapValue
 import org.neo4j.values.virtual.VirtualValues
-
-import java.util.UUID
 
 /**
  * This runtime takes on queries that work on the system database, such as multi-database and security administration commands.
@@ -116,10 +141,6 @@ case class DozerDbAdministrationCommandRuntime(
     DozerDbAdministrationCommandRuntime.emptyLogicalToExecutable
 ) extends AdministrationCommandRuntime {
 
-  // TODO: This should grabbed from the neo4j.conf file or likewise.
-  // TODO: Maybe add from GraphDatabaseSettings
-  private val maximumGdbsAllowed: Long = 100
-
   override def name: String = "dozerdb enhanced community administration-commands"
 
   private lazy val securityAuthorizationHandler =
@@ -127,13 +148,22 @@ case class DozerDbAdministrationCommandRuntime(
 
   private val config: Config = resolver.resolveDependency(classOf[Config])
 
+  private val maximumGdbsAllowed: Integer = config.get(DozerDbSettings.max_databases)
+
+  private lazy val userSecurity: UserSecurityGraphComponent =
+    resolver.resolveDependency(classOf[UserSecurityGraphComponent])
+
   def throwCantCompile(unknownPlan: LogicalPlan): Nothing = {
     throw new CantCompileQueryException(
       s"Plan is not a recognized database administration command in community edition: ${unknownPlan.getClass.getSimpleName}"
     )
   }
 
-  override def compileToExecutable(state: LogicalQuery, context: RuntimeContext): ExecutionPlan = {
+  override def compileToExecutable(
+    state: LogicalQuery,
+    context: RuntimeContext,
+    databaseMode: DatabaseMode
+  ): ExecutionPlan = {
     // Either the logical plan is a command that the partial function logicalToExecutable provides/understands OR we throw an error
     logicalToExecutable.applyOrElse(state.logicalPlan, throwCantCompile).apply(
       AdministrationCommandRuntimeContext(context)
@@ -226,11 +256,12 @@ case class DozerDbAdministrationCommandRuntime(
       context => checkAdminRightsForDBMSOrSelf(user, actions)(context)
 
     // Check that the specified user is not the logged in user (eg. for some CREATE/DROP/ALTER USER commands)
-    case AssertNotCurrentUser(source, userName, verb, violationMessage) => context =>
+    case AssertNotCurrentUser(source, userName, verb, violationMessage, errorGqlStatusObject) => context =>
         PredicateExecutionPlan(
           (params, sc) => !sc.subject().hasUsername(runtimeStringValue(userName, params)),
           onViolation = (_, _, sc) =>
             new InvalidArgumentException(
+              errorGqlStatusObject,
               s"Failed to $verb the specified user '${sc.subject().executingUser()}': $violationMessage."
             ),
           source = Some(fullLogicalToExecutable.applyOrElse(source, throwCantCompile).apply(context))
@@ -256,11 +287,12 @@ case class DozerDbAdministrationCommandRuntime(
         )
 
     // SHOW USERS
-    case ShowUsers(source, symbols, yields, returns) => context =>
+    case ShowUsers(source, withAuth, symbols, yields, returns) => context =>
         val sourcePlan: Option[ExecutionPlan] =
           Some(fullLogicalToExecutable.applyOrElse(source, throwCantCompile).apply(context))
         ShowUsersExecutionPlanner(normalExecutionEngine, securityAuthorizationHandler).planShowUsers(
-          symbols.map(_.name),
+          symbols,
+          withAuth,
           yields,
           returns,
           sourcePlan
@@ -269,7 +301,7 @@ case class DozerDbAdministrationCommandRuntime(
     // SHOW CURRENT USER
     case ShowCurrentUser(symbols, yields, returns) => _ =>
         ShowUsersExecutionPlanner(normalExecutionEngine, securityAuthorizationHandler).planShowCurrentUser(
-          symbols.map(_.name),
+          symbols,
           yields,
           returns
         )
@@ -279,7 +311,11 @@ case class DozerDbAdministrationCommandRuntime(
     case createUser: CreateUser => context =>
         val sourcePlan: Option[ExecutionPlan] =
           Some(fullLogicalToExecutable.applyOrElse(createUser.source, throwCantCompile).apply(context))
-        CreateUserExecutionPlanner(normalExecutionEngine, securityAuthorizationHandler, config).planCreateUser(
+        DozerDbCreateUserExecutionPlanner(
+          normalExecutionEngine,
+          securityAuthorizationHandler,
+          config
+        ).planCreateUser(
           createUser,
           sourcePlan
         )
@@ -289,7 +325,8 @@ case class DozerDbAdministrationCommandRuntime(
         val sourcePlan: Option[ExecutionPlan] =
           Some(fullLogicalToExecutable.applyOrElse(source, throwCantCompile).apply(context))
         makeRenameExecutionPlan(
-          "User",
+          PrivilegeGQLCodeEntity.User(),
+          userNamePropKey,
           fromUserName,
           toUserName,
           params => {
@@ -302,7 +339,12 @@ case class DozerDbAdministrationCommandRuntime(
     case alterUser: AlterUser => context =>
         val sourcePlan: Option[ExecutionPlan] =
           Some(fullLogicalToExecutable.applyOrElse(alterUser.source, throwCantCompile).apply(context))
-        AlterUserExecutionPlanner(normalExecutionEngine, securityAuthorizationHandler, config).planAlterUser(
+        DozerDbAlterUserExecutionPlanner(
+          normalExecutionEngine,
+          securityAuthorizationHandler,
+          userSecurity,
+          config
+        ).planAlterUser(
           alterUser,
           sourcePlan
         )
@@ -317,11 +359,133 @@ case class DozerDbAdministrationCommandRuntime(
     // ALTER CURRENT USER SET PASSWORD FROM 'currentPassword' TO $newPassword
     // ALTER CURRENT USER SET PASSWORD FROM $currentPassword TO 'newPassword'
     // ALTER CURRENT USER SET PASSWORD FROM $currentPassword TO $newPassword
-    case SetOwnPassword(newPassword, currentPassword) => _ =>
+    case SetOwnPassword(source, newPassword, currentPassword) => context =>
+        val sourcePlan: Option[ExecutionPlan] =
+          Some(fullLogicalToExecutable.applyOrElse(source, throwCantCompile).apply(context))
         SetOwnPasswordExecutionPlanner(normalExecutionEngine, securityAuthorizationHandler, config).planSetOwnPassword(
           newPassword,
-          currentPassword
+          currentPassword,
+          sourcePlan
         )
+
+    case StopDatabase(source: AdministrationCommandLogicalPlan, databaseName: DatabaseName) => (context) => {
+
+        val nameFields: DatabaseNameFields = getDatabaseNameFields(
+          "databaseName",
+          databaseName
+        )
+        val nameValue: Value = nameFields.nameValue
+        // TopologyGraphDbmsModel.DATABASE_NAME
+        // Cypher query to drop the database node from the system graph
+        UpdatingSystemCommandExecutionPlan(
+          "" +
+            "StopDatabase",
+          normalExecutionEngine,
+          securityAuthorizationHandler,
+          s"""
+             | MATCH (database:Database {name: $$name})
+             | SET database.status = '${DatabaseStatus.Offline.stringValue()}',
+             |     database.stopped_at = datetime(),
+             |     database.started_at = null,
+             |     database.updated_at = datetime()
+             | RETURN database.name as name, database.currentStatus as status
+    """.stripMargin,
+          VirtualValues.map(
+            Array("name"),
+            Array(nameValue)
+          ),
+          QueryHandler
+            .handleError {
+              case (error, _) =>
+                new IllegalStateException(
+                  s"Could not STOP the database called ${nameValue}.",
+                  error
+                )
+            },
+          Some(fullLogicalToExecutable.applyOrElse(source, throwCantCompile).apply(context))
+        )
+      }
+
+    case StartDatabase(source: AdministrationCommandLogicalPlan, databaseName: DatabaseName) => (context) => {
+
+        val nameFields: DatabaseNameFields = getDatabaseNameFields(
+          "databaseName",
+          databaseName
+        )
+        val nameValue: Value = nameFields.nameValue
+        // TopologyGraphDbmsModel.DATABASE_NAME
+        // Cypher query to drop the database node from the system graph
+        UpdatingSystemCommandExecutionPlan(
+          "" +
+            "StartDatabase",
+          normalExecutionEngine,
+          securityAuthorizationHandler,
+          s"""
+             | MATCH (database:Database {name: $$name})
+             | SET database.status = '${DatabaseStatus.Online.stringValue()}',
+             |     database.stopped_at = null,
+             |     database.started_at = datetime(),
+             |     database.updated_at = datetime()
+             | RETURN database.name as name, database.currentStatus as status
+    """.stripMargin,
+          VirtualValues.map(
+            Array("name"),
+            Array(nameValue)
+          ),
+          QueryHandler
+            .handleError {
+              case (error, _) =>
+                new IllegalStateException(
+                  s"Could not START the database called ${nameValue}.",
+                  error
+                )
+            },
+          Some(fullLogicalToExecutable.applyOrElse(source, throwCantCompile).apply(context))
+        )
+      }
+
+    case DropDatabase(source, databaseName, additionalAction, forceComposite, aliasAction) => (context) =>
+        {
+          val config: Config = resolver.resolveDependency(classOf[Config])
+
+          val nameFields: DatabaseNameFields = getDatabaseNameFields(
+            "databaseName",
+            databaseName
+          )
+          val parameterTransformer = ParameterTransformer()
+            .convert(nameFields.nameConverter)
+
+          // Cypher query to drop the database node from the system graph
+          UpdatingSystemCommandExecutionPlan(
+            "DropDatabase",
+            normalExecutionEngine,
+            securityAuthorizationHandler,
+            s"""
+               | MATCH (database:Database {name: $$`${nameFields.nameKey}`})
+               | OPTIONAL MATCH (database)-[r]-()
+               | OPTIONAL MATCH (databaseName:DatabaseName {name: $$`${nameFields.nameKey}`})
+               | OPTIONAL MATCH (databaseName)-[r2]-()
+               | DELETE r, database, r2, databaseName
+               | WITH $$`${nameFields.nameKey}` as droppedName
+               | CREATE (deletedDatabase:DeletedDatabase {name: droppedName, timestamp: timestamp()})
+               | RETURN droppedName
+    """.stripMargin,
+            VirtualValues.map(
+              Array(nameFields.nameKey),
+              Array(nameFields.nameValue)
+            ),
+            QueryHandler
+              .handleError {
+                case (error, _) =>
+                  new IllegalStateException(
+                    s"Could not drop the database called ${nameFields.nameValue}.",
+                    error
+                  )
+              },
+            Some(fullLogicalToExecutable.applyOrElse(source, throwCantCompile).apply(context)),
+            parameterTransformer = parameterTransformer
+          )
+        }
 
       /*
     Function Name: CreateDatabase
@@ -355,7 +519,7 @@ case class DozerDbAdministrationCommandRuntime(
     If the database name is invalid, an `InvalidArgumentException` will be thrown with the validation error message. If the database creation fails during the execution of the plan, an `IllegalStateException` is thrown indicating that the new database could not be created.
        */
 
-      /**
+    /**
      * case class CreateDatabase(
      * source: AdministrationCommandLogicalPlan,
      * databaseName: Either[String, Parameter],
@@ -366,88 +530,66 @@ case class DozerDbAdministrationCommandRuntime(
      * )(implicit idGen: IdGen) extends DatabaseAdministrationLogicalPlan(Some(source))
      *
      */
-    //  case ShowDatabase(scope, verbose, symbols, yields, returns) => _ =>
-    case CreateDatabase(source, databaseName, _, _, _, _) => (context) =>
-        {
-          // TODO: Put this at top in main class.
-          val config: Config = resolver.resolveDependency(classOf[Config])
-          val defaultGdbNameFromConfig: String = config.get(GraphDatabaseSettings.initial_default_database)
-          val valuePropNames: Array[String] = Array("default", "name", "status", "uuid")
+    case CreateDatabase(source, databaseName, _, _, _, _) => (context) => {
+        // TODO: Put this at top in main class.
+        val config: Config = resolver.resolveDependency(classOf[Config])
+        val defaultGdbNameFromConfig: String = config.get(GraphDatabaseSettings.initial_default_database)
 
-          val nameFields: NameFields = getNameFields(
-            "databaseName",
-            databaseName,
-            valueMapper = nameString => {
-              val normalizedDatabaseName: NormalizedDatabaseName = new NormalizedDatabaseName(nameString)
-              try {
-                DatabaseNameValidator.validateExternalDatabaseName(normalizedDatabaseName)
-              } catch {
-                case exception: IllegalArgumentException =>
-                  throw new InvalidArgumentException(exception.getMessage)
-              }
-              normalizedDatabaseName.name
+        val nameFields = getNameFields(
+          "databaseName",
+          databaseName,
+          valueMapper = nameString => {
+            val normalizedDatabaseName: NormalizedDatabaseName = new NormalizedDatabaseName(nameString)
+            try {
+              DatabaseNameValidator.validateExternalDatabaseName(normalizedDatabaseName)
+            } catch {
+              case exception: IllegalArgumentException =>
+                throw new InvalidArgumentException(exception.getMessage)
             }
-          )
-          val nameValue: Value = nameFields.nameValue
+            normalizedDatabaseName.name
+          }
+        )
 
-          UpdatingSystemCommandExecutionPlan(
-            "CreateDatabase",
-            normalExecutionEngine,
-            securityAuthorizationHandler,
-            s"""
-               | CREATE (database:Database)<-[:TARGETS]-(:DatabaseName {displayName: $$name, name: $$name, namespace: 'system-root', primary:true})
-               | SET
-               | database.access = 'READ_WRITE',
-               | database.created_at = datetime(),
-               | database.default = $$default,
-               | database.name = $$name,
-               | database.status = $$status,
-               | database.uuid = $$uuid
-               | RETURN database.name as name, database.status as status, database.uuid as uuid
+        val parameterTransformer = ParameterTransformer()
+          .convert(nameFields.nameConverter)
+
+        UpdatingSystemCommandExecutionPlan(
+          "CreateDatabase",
+          normalExecutionEngine,
+          securityAuthorizationHandler,
+          s"""
+             | CREATE (database:Database)<-[:TARGETS]-(:DatabaseName {displayName: $$`${nameFields.nameKey}`,
+             | name: $$`${nameFields.nameKey}`, namespace: 'system-root', primary:true})
+             | SET
+             | database.access = 'READ_WRITE',
+             | database.created_at = datetime(),
+             | database.default =  $$default,
+             | database.name = $$`${nameFields.nameKey}`,
+             | database.status = $$status,
+             | database.uuid = randomUUID()
+             | RETURN database.name as name, database.status as status, database.uuid as uuid
         """.stripMargin,
-            VirtualValues.map(
-              valuePropNames,
-              Array(
-                Values.booleanValue(nameValue.equals(defaultGdbNameFromConfig)),
-                nameValue,
-                Values.stringValue(DatabaseStatus.Online.stringValue()),
-                Values.stringValue(UUID.randomUUID().toString())
-              )
-            ),
-            QueryHandler
-              .handleError {
-                case (error, _) =>
-                  new IllegalStateException(
-                    s"Could not create new gdb called ${nameValue}. It most likely already exists.",
-                    error
-                  )
-              },
-            Some(fullLogicalToExecutable.applyOrElse(source, throwCantCompile).apply(context))
-          )
-        } // End case CreateDatabase
-
-    /*
-    Function Name: EnsureValidNumberOfDatabases
-
-    The `EnsureValidNumberOfDatabases` function is used to ensure that the number of databases in the Neo4j instance does not exceed a certain limit, specified by `maximumGdbsAllowed`.
-
-    Parameters:
-    1. `source`: This refers to the source of the database from where the operation is invoked.
-
-    Description:
-    This function initiates an `UpdatingSystemCommandExecutionPlan` with the task "EnsureValidNumberOfDatabases". It begins by executing a Cypher query to match all nodes labeled as 'Database' and then return the count of such nodes as `gdbCount`.
-
-    This function does not require any additional input parameters, so `VirtualValues.EMPTY_MAP` is passed.
-
-    The `handleResult` function of `QueryHandler` is utilized to process the count of the databases. The count `gdbCount` is cast to a `LongValue` and checked against the maximum limit of allowed databases `maximumGdbsAllowed`.
-
-    If the number of existing databases (`gdbCountLong`) is greater than or equal to the maximum allowed databases, a `DatabaseLimitReachedException` is thrown with the message "Database Limit Reached Exception".
-
-    Finally, the function applies the `source` to the `fullLogicalToExecutable` function to compile and execute the operation.
-
-    Errors:
-    In case the number of databases exceeds the maximum allowed limit, a `DatabaseLimitReachedException` is thrown.
-     */
+          VirtualValues.map(
+            Array(nameFields.nameKey, "default", "status"),
+            Array(
+              nameFields.nameValue,
+              Values.booleanValue(nameFields.nameValue.equals(defaultGdbNameFromConfig)),
+              Values.stringValue(DatabaseStatus.Online.stringValue())
+            )
+          ),
+          QueryHandler
+            .handleError {
+              case (error, params) =>
+                new IllegalStateException(
+                  s"Could not create new gdb called '${runtimeStringValue(databaseName, params)}'. It most likely already exists.",
+                  error
+                )
+            },
+          Some(fullLogicalToExecutable.applyOrElse(source, throwCantCompile).apply(context)),
+          parameterTransformer =
+            parameterTransformer
+        )
+      } // End case CreateDatabase
 
     case AssertManagementActionNotBlocked(action: AdministrationAction) => context =>
         AuthorizationAndPredicateExecutionPlan(
@@ -464,12 +606,115 @@ case class DozerDbAdministrationCommandRuntime(
               )
             )),
           violationMessage = adminActionErrorMessage
-          // source = getSource(action, context)
         )
 
     case EnsureNameIsNotAmbiguous(source, databaseName, isComposite) =>
       (context) => fullLogicalToExecutable.applyOrElse(source, throwCantCompile).apply(context)
 
+    case AssertCanDropDatabase(
+        source: PrivilegePlan,
+        databaseName: DatabaseName, // NamespacedName from parent.
+        action: DbmsAction
+      ) => (context) =>
+        AuthorizationAndPredicateExecutionPlan(
+          securityAuthorizationHandler,
+          (params, securityContext) =>
+            Seq((
+              action,
+              securityContext.allowsAdminAction(
+                new AdminActionOnResource(
+                  ActionMapper.asKernelAction(action),
+                  new DatabaseScope(runtimeStringValue(databaseName, params)),
+                  Segment.ALL
+                )
+              )
+            )),
+          violationMessage = adminActionErrorMessage
+          // source = getSource(source, context)
+        )
+
+    // TODO: We need to implement this better.
+    case EnsureDatabaseSafeToDelete(
+        source: AdministrationCommandLogicalPlan,
+        databaseName: DatabaseName,
+        aliasAction: DropDatabaseAliasAction
+      ) => (context) =>
+        val valuePropNames: Array[String] = Array("name")
+        val nameFields: DatabaseNameFields = getDatabaseNameFields(
+          "databaseName",
+          databaseName
+        )
+        val nameValue: Value = nameFields.nameValue
+
+        UpdatingSystemCommandExecutionPlan(
+          "EnsureDatabaseSafeToDelete",
+          normalExecutionEngine,
+          securityAuthorizationHandler,
+          s"""
+             | MATCH (database:Database {name: $$name}) RETURN database.name as name
+        """.stripMargin,
+          VirtualValues.map(
+            valuePropNames,
+            Array(
+              nameValue
+            )
+          ),
+          QueryHandler
+            .handleNoResult(params =>
+              Some(ThrowException(
+                new CypherExecutionException(
+                  s"Database not found:  '${runtimeStringValue(databaseName, params)}'."
+                )
+              ))
+            )
+            .handleResult((_, name, params) => {
+              // val nameString = name.asInstanceOf[String].toString()
+              Continue
+            }),
+          Some(fullLogicalToExecutable.applyOrElse(source, throwCantCompile).apply(context))
+        )
+
+    case EnsureValidNonSystemDatabase(source, command, databaseName, action, aliasName) => (context) =>
+        val valuePropNames: Array[String] = Array("name")
+        val nameFields: DatabaseNameFields = getDatabaseNameFields(
+          "databaseName",
+          databaseName
+        )
+        val nameValue: Value = nameFields.nameValue
+
+        UpdatingSystemCommandExecutionPlan(
+          "EnsureValidNonSystemDatabase",
+          normalExecutionEngine,
+          securityAuthorizationHandler,
+          s"""
+             | MATCH (database:Database {name: $$name}) RETURN database.name as name
+        """.stripMargin,
+          VirtualValues.map(
+            valuePropNames,
+            Array(
+              nameValue
+            )
+          ),
+          QueryHandler
+            .handleNoResult(params =>
+              Some(ThrowException(
+                new CypherExecutionException(
+                  s"Database not found:  '${runtimeStringValue(databaseName, params)}'."
+                )
+              ))
+            )
+            .handleResult((_, name, params) => {
+              val nameString = name.asInstanceOf[UTF8StringValue].stringValue()
+              // If the nameString is the system database then throw an error
+              if (NamedDatabaseId.SYSTEM_DATABASE_NAME.equalsIgnoreCase(nameString)) {
+                throw new CypherExecutionException(
+                  "You can not delete the system database."
+                );
+              }
+              Continue
+            }),
+          Some(fullLogicalToExecutable.applyOrElse(source, throwCantCompile).apply(context))
+        )
     case EnsureValidNumberOfDatabases(source) => (context) =>
         UpdatingSystemCommandExecutionPlan(
           "EnsureValidNumberOfDatabases",
@@ -499,54 +744,59 @@ case class DozerDbAdministrationCommandRuntime(
           normalExecutionEngine,
           securityAuthorizationHandler
         )
-          .planShowDatabases(scope, verbose, symbols.map(_.name), yields, returns)
+          .planShowDatabases(scope, verbose, symbols, yields, returns)
 
-    case DoNothingIfNotExists(source, label, name, operation, valueMapper) => context =>
+    case DoNothingIfNotExists(source, command, entity, name, operation, valueMapper) => context =>
         val sourcePlan: Option[ExecutionPlan] =
           Some(fullLogicalToExecutable.applyOrElse(source, throwCantCompile).apply(context))
         DoNothingExecutionPlanner(normalExecutionEngine, securityAuthorizationHandler).planDoNothingIfNotExists(
-          label,
+          command,
+          entity,
           name,
           valueMapper,
           operation,
           sourcePlan
         )
 
-    case DoNothingIfExists(source, label, name, valueMapper) => context =>
+    case DoNothingIfExists(source, command, label, name, valueMapper) => context =>
         val sourcePlan: Option[ExecutionPlan] =
           Some(fullLogicalToExecutable.applyOrElse(source, throwCantCompile).apply(context))
         DoNothingExecutionPlanner(normalExecutionEngine, securityAuthorizationHandler).planDoNothingIfExists(
+          command,
           label,
           name,
           valueMapper,
           sourcePlan
         )
 
-    case DoNothingIfDatabaseNotExists(source, name, operation, databaseTypeFilter) => context =>
+    case DoNothingIfDatabaseNotExists(source, command, name, operation, databaseTypeFilter) => context =>
         val sourcePlan: Option[ExecutionPlan] =
           Some(fullLogicalToExecutable.applyOrElse(source, throwCantCompile).apply(context))
         DoNothingExecutionPlanner(normalExecutionEngine, securityAuthorizationHandler).planDoNothingIfDatabaseNotExists(
+          command,
           name,
           operation,
           sourcePlan,
           databaseTypeFilter
         )
 
-    case DoNothingIfDatabaseExists(source, name, databaseTypeFilter) => context =>
+    case DoNothingIfDatabaseExists(source, command, name, databaseTypeFilter) => context =>
         val sourcePlan: Option[ExecutionPlan] =
           Some(fullLogicalToExecutable.applyOrElse(source, throwCantCompile).apply(context))
         DoNothingExecutionPlanner(normalExecutionEngine, securityAuthorizationHandler).planDoNothingIfDatabaseExists(
+          command,
           name,
           sourcePlan,
           databaseTypeFilter
         )
 
     // Ensure that the role or user exists before being dropped
-    case EnsureNodeExists(source, label, name, valueMapper, extraFilter, labelDescription, action) => context =>
+    case EnsureNodeExists(source, command, entity, name, valueMapper, extraFilter, labelDescription, action) =>
+      context =>
         val sourcePlan: Option[ExecutionPlan] =
           Some(fullLogicalToExecutable.applyOrElse(source, throwCantCompile).apply(context))
         EnsureNodeExistsExecutionPlanner(normalExecutionEngine, securityAuthorizationHandler)
-          .planEnsureNodeExists(label, name, valueMapper, extraFilter, labelDescription, action, sourcePlan)
+          .planEnsureNodeExists(command, entity, name, valueMapper, extraFilter, labelDescription, action, sourcePlan)
 
     // SUPPORT PROCEDURES (need to be cleared before here)
     case SystemProcedureCall(_, call, returns, _, checkCredentialsExpired) => _ =>
@@ -555,14 +805,57 @@ case class DozerDbAdministrationCommandRuntime(
           returns,
           checkCredentialsExpired
         )
+    case CheckNativeAuthentication() => _ =>
+        val usernameKey = internalKey("username")
+        val nativeAuth = internalKey("nativelyAuthenticated")
 
+        def currentUser(p: MapValue): String = p.get(usernameKey).asInstanceOf[TextValue].stringValue()
+
+        UpdatingSystemCommandExecutionPlan(
+          "CheckNativeAuthentication",
+          normalExecutionEngine,
+          securityAuthorizationHandler,
+          s"RETURN $$`$nativeAuth` AS nativelyAuthenticated",
+          MapValue.EMPTY,
+          QueryHandler
+            .handleError {
+              case (error: HasStatus, p) if error.status() == Status.Cluster.NotALeader =>
+                DatabaseAdministrationOnFollowerException.notALeader(
+                  "ALTER CURRENT USER SET PASSWORD",
+                  s"User '${currentUser(p)}' failed to alter their own password",
+                  error
+                )
+              case (error: Neo4jException, _) => error
+              case (error, p) =>
+                new CypherExecutionException(s"User '${currentUser(p)}' failed to alter their own password.", error)
+            }
+            .handleResult((_, value, _) => {
+              if (value eq BooleanValue.TRUE) Continue
+              else ThrowException(new AuthorizationViolationException("`ALTER CURRENT USER` is not permitted."))
+            }),
+          parameterTransformer = ParameterTransformer((_, securityContext, _) =>
+            VirtualValues.map(
+              Array(nativeAuth, usernameKey),
+              Array(
+                Values.booleanValue(securityContext.nativelyAuthenticated()),
+                Values.utf8Value(securityContext.subject().executingUser())
+              )
+            )
+          ),
+          checkCredentialsExpired = false
+        )
     // Non-administration commands that are allowed on system database, e.g. SHOW PROCEDURES
-    case AllowedNonAdministrationCommands(statement) => _ =>
+    case AllowedNonAdministrationCommands(statement) => context =>
+        // While running against system will override most pre-parser options.
+        // However, we shouldn't override the Cypher version,
+        // so let's prepend the inner query with the relevant Cypher version.
+        val versionName = context.runtimeContext.cypherVersion.versionName
+        val versionString = s"CYPHER $versionName "
         SystemCommandExecutionPlan(
           "AllowedNonAdministrationCommand",
           normalExecutionEngine,
           securityAuthorizationHandler,
-          QueryRenderer.render(statement),
+          versionString + QueryRenderer.render(statement),
           MapValue.EMPTY,
           // If we have a non admin command executing in the system database, forbid it to make reads / writes
           // from the system graph. This is to prevent queries such as SHOW PROCEDURES YIELD * RETURN ()--()
@@ -583,13 +876,6 @@ case class DozerDbAdministrationCommandRuntime(
     }
     logicalToExecutable.isDefinedAt(logicalPlan)
   }
-}
-
-object DatabaseStatus extends Enumeration {
-  type Status = TextValue
-
-  val Online: TextValue = Values.utf8Value("online")
-  val Offline: TextValue = Values.utf8Value("offline")
 }
 
 object DozerDbAdministrationCommandRuntime {

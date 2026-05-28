@@ -14,12 +14,23 @@ import static java.util.Objects.requireNonNull;
 import static org.neo4j.dbms.systemgraph.TopologyGraphDbmsModel.DATABASE_LABEL;
 import static org.neo4j.kernel.database.NamedDatabaseId.NAMED_SYSTEM_DATABASE_ID;
 
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.nio.file.StandardCopyOption;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
+import java.util.HashSet;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
-import java.util.stream.Collectors;
+import org.neo4j.configuration.Config;
+import org.neo4j.configuration.DozerDbSettings;
+import org.neo4j.configuration.GraphDatabaseSettings;
 import org.neo4j.dbms.api.DatabaseExistsException;
 import org.neo4j.dbms.api.DatabaseManagementException;
+import org.neo4j.dbms.systemgraph.TopologyGraphDbmsModel;
 import org.neo4j.graphdb.Node;
 import org.neo4j.graphdb.factory.module.GlobalModule;
 import org.neo4j.kernel.database.Database;
@@ -62,6 +73,8 @@ public final class MultiDatabaseManager {
 
     private final DatabaseOperationCounts.Counter counter;
 
+    private final Config config;
+
     public MultiDatabaseManager(
             GlobalModule globalModule,
             DatabaseRepository<StandaloneDatabaseContext> databaseRepository,
@@ -70,6 +83,7 @@ public final class MultiDatabaseManager {
         this.databaseRepository = databaseRepository;
         this.databaseContextFactory = databaseContextFactory;
         this.counter = globalModule.getGlobalDependencies().resolveDependency(DatabaseOperationCounts.Counter.class);
+        this.config = globalModule.getGlobalConfig();
     }
 
     /**
@@ -91,18 +105,110 @@ public final class MultiDatabaseManager {
         return databaseContext;
     }
 
-    public void dropDatabase(NamedDatabaseId ignore) {
-        // TODO: Implement
+    public void dropDatabase(NamedDatabaseId namedDatabaseId) {
+        // Ensure the database exists
+        Optional<StandaloneDatabaseContext> contextOptional = databaseRepository.getDatabaseContext(namedDatabaseId);
+
+        if (contextOptional.isEmpty()) {
+            log.warn("Database '%s' does not exist and cannot be dropped.", namedDatabaseId.name());
+            return;
+        }
+
+        StandaloneDatabaseContext context = contextOptional.get();
+
+        // Stop the database before dropping it
+        try {
+            log.info("Stopping database '%s' before dropping.", namedDatabaseId.name());
+            // context.database().stop();
+            this.stopDatabase(context);
+        } catch (Exception e) {
+            log.error(
+                    "Failed to stop database '%s' before dropping. Error: %s", namedDatabaseId.name(), e.getMessage());
+            throw new DatabaseManagementException("Failed to stop the database before dropping.", e);
+        }
+
+        // Drop the database from the system
+        try {
+            log.info("Dropping database '%s'.", namedDatabaseId.name());
+            databaseRepository.remove(namedDatabaseId); // Remove it from repository
+            context.database().prepareToDrop();
+
+            // TODO: In the future we can backup the specific database before dropping it.
+            // backupBeforeDelete(namedDatabaseId.name());
+
+            context.database().drop();
+
+            log.info("Dropped database '%s' successfully.", namedDatabaseId.name());
+
+        } catch (Exception e) {
+            log.error("Failed to drop database '%s'. Error: %s", namedDatabaseId.name(), e.getMessage());
+            throw new DatabaseManagementException("Failed to drop the database.", e);
+        }
+    }
+
+    /**
+     * Copies database before dropping it.
+     * @param dbName
+     * @throws IOException
+     */
+    private void backupBeforeDelete(String dbName) throws IOException {
+        // Get the Neo4j data directory from the configuration
+        String dataDirectory = config.get(GraphDatabaseSettings.data_directory).toString();
+
+        // Get current timestamp
+        String timestamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMddHHmmss"));
+
+        // Paths for the current and deleted database directories with timestamp
+        Path dbSourcePath = Paths.get(dataDirectory, "databases", dbName);
+        Path txSourcePath = Paths.get(dataDirectory, "transactions", dbName);
+
+        Path dbDeletedPath = Paths.get(dataDirectory, "deleted", "databases", dbName + "-" + timestamp);
+        Path txDeletedPath = Paths.get(dataDirectory, "deleted", "transactions", dbName + "-" + timestamp);
+
+        // Ensure the deleted directories exist or create them
+        try {
+            Files.createDirectories(dbDeletedPath.getParent());
+            Files.createDirectories(txDeletedPath.getParent());
+
+            // Move the database folder with timestamp
+            if (Files.exists(dbSourcePath)) {
+
+                log.info("Moving database directory: %s to %s", dbSourcePath.toString(), dbDeletedPath.toString());
+                Files.copy(dbSourcePath, dbDeletedPath, StandardCopyOption.REPLACE_EXISTING);
+            } else {
+
+                log.warn("Database directory does not exist: %s", dbSourcePath.toString());
+            }
+
+            // Move the transaction folder with timestamp
+            if (Files.exists(txSourcePath)) {
+                log.info("Moving transaction directory: %s to %s", txSourcePath.toString(), txDeletedPath.toString());
+                Files.copy(txSourcePath, txDeletedPath, StandardCopyOption.REPLACE_EXISTING);
+            } else {
+                log.warn("Transaction directory does not exist: %s", txSourcePath.toString());
+            }
+
+            log.info(
+                    "Database and transaction directories for '%s' moved to deleted with timestamp successfully.",
+                    dbName);
+
+        } catch (IOException e) {
+            log.error("Failed to move database directories for '%s'. Error: %s", dbName, e.getMessage());
+            throw e;
+        }
     }
 
     public void startDatabase(NamedDatabaseId namedDatabaseId) {
-        // TODO: Check is isStarted is true.
-        this.databaseRepository
-                .getDatabaseContext(namedDatabaseId)
-                .get()
-                .database()
-                .start();
-        this.counter.increaseStartCount();
+        try {
+
+            Optional<StandaloneDatabaseContext> contextOptional =
+                    databaseRepository.getDatabaseContext(namedDatabaseId);
+
+            this.startDatabase(contextOptional.get());
+
+        } catch (Throwable t) {
+            log.error("Failed to start " + namedDatabaseId, t);
+        }
     }
 
     public void startDatabase(StandaloneDatabaseContext context) {
@@ -111,11 +217,10 @@ public final class MultiDatabaseManager {
             log.info("Starting '%s'.", namedDatabaseId);
             Database database = context.database();
             database.start();
+            this.counter.increaseStartCount();
         } catch (Throwable t) {
 
-            log.error("Failed to start " + namedDatabaseId, t);
-            context.fail(new UnableToStartDatabaseException(
-                    format("An error occurred! Unable to start `%s`.", namedDatabaseId), t));
+            context.fail(UnableToStartDatabaseException.unableToStartDb(namedDatabaseId, t));
         }
     }
 
@@ -130,6 +235,7 @@ public final class MultiDatabaseManager {
 
             database.stop();
             log.info("Stopped '%s' successfully.", namedDatabaseId);
+            this.counter.increaseStopCount();
         } catch (Throwable t) {
             log.error("Failed to stop " + namedDatabaseId, t);
             context.fail(new DatabaseManagementException(
@@ -137,22 +243,27 @@ public final class MultiDatabaseManager {
         }
     }
 
-    public void stopDatabase(NamedDatabaseId namedDatabaseId, StandaloneDatabaseContext context) {
-        try {
-            context.database().stop();
-        } catch (Throwable t) {
-            log.error("Failed to stop " + namedDatabaseId, t);
-            context.fail(t);
+    public void stopDatabase(NamedDatabaseId namedDatabaseId) {
+        Optional<StandaloneDatabaseContext> contextOptional = databaseRepository.getDatabaseContext(namedDatabaseId);
+
+        if (contextOptional.isEmpty()) {
+            log.warn("Database '%s' does not exist and cannot be stopped.", namedDatabaseId.name());
+            return;
         }
+
+        StandaloneDatabaseContext context = contextOptional.get();
+
+        this.stopDatabase(context);
     }
 
-    // TODO: We can also remove this check completely if needed.
     private void checkDatabaseLimit(NamedDatabaseId namedDatabaseId) {
 
-        // TODO:  Get the actual count from the Graph configuration.
-        if (databaseRepository.registeredDatabases().size() >= 100) {
-            throw new DatabaseManagementException(
-                    "Could not create gdb: " + namedDatabaseId.name() + " because you have exceeded the limit of 100.");
+        // Default to 100 if the max databases is not set in the configuration.
+        Integer maxDatabases =
+                Optional.ofNullable(config.get(DozerDbSettings.max_databases)).orElse(100);
+        if (databaseRepository.registeredDatabases().size() >= maxDatabases) {
+            throw new DatabaseManagementException("Could not create gdb: " + namedDatabaseId.name()
+                    + " because you have exceeded the limit of " + maxDatabases + ".");
         }
     }
 
@@ -189,20 +300,47 @@ public final class MultiDatabaseManager {
      *         system, or null if an exception occurred.
      */
     public Set<NamedDatabaseId> listAllNamedDatabaseIds() {
-        Set<NamedDatabaseId> namedDatabaseIds = null; // Initialize to an empty set
+        return listAllNamedDatabaseIds(null);
+    }
+
+    public Set<NamedDatabaseId> listAllNamedDatabaseIds(TopologyGraphDbmsModel.DatabaseStatus databaseStatus) {
+        Set<NamedDatabaseId> namedDatabaseIds = new HashSet<>();
 
         try (var transaction = this.databaseRepository
-                        .getDatabaseContext(NAMED_SYSTEM_DATABASE_ID)
-                        .orElseThrow()
-                        .databaseFacade()
-                        .beginTx();
-                var nodeStream = transaction.findNodes(DATABASE_LABEL).stream()) {
+                .getDatabaseContext(NAMED_SYSTEM_DATABASE_ID)
+                .orElseThrow()
+                .databaseFacade()
+                .beginTx()) {
 
-            namedDatabaseIds = nodeStream.map(this::namedDatabaseIdFromNode).collect(Collectors.toSet());
+            // Retrieve all nodes with the DATABASE_LABEL
+            var nodeStream = transaction.findNodes(DATABASE_LABEL).stream();
+
+            // Process each node and retrieve the status directly from node properties
+            nodeStream.forEach(node -> {
+                NamedDatabaseId dbId = namedDatabaseIdFromNode(node);
+
+                // Assuming status is stored as a property on the node, adjust the property key as needed
+                String nodeStatus =
+                        (String) node.getProperty("status", "UNKNOWN"); // Default to "UNKNOWN" if status is absent
+
+                log.info("Database Name: " + dbId.name() + ", Status: " + nodeStatus);
+
+                // Check if the status matches the specified `databaseStatus`, or add all if null
+                if (databaseStatus == null || databaseStatus.statusName().equals(nodeStatus)) {
+                    namedDatabaseIds.add(dbId);
+                }
+            });
+
         } catch (Exception e) {
-            log.error("An error occurred trying to list all the gdbs. Error:", e);
+            log.error("An error occurred trying to list all the databases. Error:", e);
         }
 
+        log.info("Returning Named Database IDs: " + namedDatabaseIds);
         return namedDatabaseIds;
+    }
+
+    private TopologyGraphDbmsModel.DatabaseStatus getDatabaseStatus(Node node) {
+        String status = (String) node.getProperty("status", null);
+        return status != null ? TopologyGraphDbmsModel.DatabaseStatus.valueOf(status) : null;
     }
 }

@@ -26,12 +26,14 @@
 package org.neo4j.cypher.internal
 
 import org.neo4j.cypher.internal.cache.CypherQueryCaches
+import org.neo4j.cypher.internal.compiler.CypherParsingConfig
 import org.neo4j.cypher.internal.compiler.CypherPlannerConfiguration
+import org.neo4j.cypher.internal.frontend.phases.InternalSyntaxUsageStats
 import org.neo4j.cypher.internal.options.CypherPlannerOption
 import org.neo4j.cypher.internal.options.CypherRuntimeOption
-import org.neo4j.cypher.internal.options.CypherUpdateStrategy
 import org.neo4j.cypher.internal.planning.CypherPlanner
 import org.neo4j.cypher.internal.runtime.CypherRuntimeConfiguration
+import org.neo4j.cypher.internal.util.InternalNotificationStats
 import org.neo4j.kernel.GraphDatabaseQueryService
 import org.neo4j.kernel.database.DatabaseReferenceRepository
 import org.neo4j.logging.InternalLog
@@ -45,6 +47,7 @@ class DozerDbCompilerFactory(
   graph: GraphDatabaseQueryService,
   kernelMonitors: monitoring.Monitors,
   logProvider: InternalLogProvider,
+  parsingConfig: CypherParsingConfig,
   plannerConfig: CypherPlannerConfiguration,
   runtimeConfig: CypherRuntimeConfiguration,
   queryCaches: CypherQueryCaches
@@ -57,22 +60,25 @@ class DozerDbCompilerFactory(
   override def createCompiler(
     cypherPlanner: CypherPlannerOption,
     cypherRuntime: CypherRuntimeOption,
-    cypherUpdateStrategy: CypherUpdateStrategy,
-    executionEngineProvider: () => ExecutionEngine
+    materializedEntitiesMode: Boolean,
+    executionEngineProvider: () => ExecutionEngine,
+    outerExecutionEngineProvider: Option[() => ExecutionEngine]
   ): Compiler = {
 
     val dependencies = graph.getDependencyResolver
 
     val planner =
       CypherPlanner(
+        parsingConfig,
         plannerConfig,
         MasterCompiler.CLOCK,
         kernelMonitors,
         log,
         queryCaches,
         cypherPlanner,
-        cypherUpdateStrategy,
-        dependencies.resolveDependency(classOf[DatabaseReferenceRepository])
+        dependencies.resolveDependency(classOf[DatabaseReferenceRepository]),
+        dependencies.resolveDependency(classOf[InternalNotificationStats]),
+        dependencies.resolveDependency(classOf[InternalSyntaxUsageStats])
       )
 
     val runtime =
